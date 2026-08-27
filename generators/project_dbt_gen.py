@@ -75,8 +75,21 @@ class ProjectDBTGenerator:
             all_models = {}
             for pkg_name in transform_packages:
                 pkg_ir = ir_project.package_irs[pkg_name]
-                models = self._generate_package_models(pkg_ir, output_dir, ir_project)
-                all_models[pkg_name] = models
+                try:
+                    # pkg_name (the project-registry key, filename-derived)
+                    # must be used consistently with the directory
+                    # _create_unified_dbt_project already created - it can
+                    # diverge from pkg_ir.package_name (the name embedded in
+                    # the DTSX XML), e.g. when a package file was renamed
+                    # without updating its internal SSIS package name.
+                    models = self._generate_package_models(pkg_ir, output_dir, ir_project, pkg_name)
+                    all_models[pkg_name] = models
+                except Exception as e:
+                    # Isolate failures per package - one broken package must
+                    # not silently discard every other package's output.
+                    self.logger.error(f"Failed to generate models for package '{pkg_name}': {e}")
+                    result["errors"].append(f"{pkg_name}: {e}")
+                    all_models[pkg_name] = {"staging": [], "intermediate": [], "marts": []}
             
             # Generate cross-package dependencies
             dependencies = self._analyze_cross_package_dependencies(ir_project, transform_packages)
@@ -103,25 +116,24 @@ class ProjectDBTGenerator:
         return result
     
     def _create_unified_dbt_project(self, ir_project: IRProject, output_dir: Path, transform_packages: List[str]):
-        """Create the unified dbt project structure."""
-        
+        """Create the unified dbt project structure.
+
+        Layout is the standard dbt convention: models/staging,
+        models/intermediate, models/marts, with every package's models
+        living directly in those three folders (distinguished by name and
+        by a '<package>' tag, not by a per-package subfolder). No folder is
+        created up front per package - one always existing empty just
+        because a package happened to produce no dbt models (e.g. a
+        Controller_* orchestration-only package) was mistaken for a bug.
+        """
+
         # Create directory structure
         models_dir = output_dir / "models"
         models_dir.mkdir(exist_ok=True)
-        
-        # Create package-specific subdirectories
-        for pkg_name in transform_packages:
-            pkg_dir = models_dir / pkg_name.lower()
-            pkg_dir.mkdir(exist_ok=True)
-            
-            # Create staging/intermediate/marts structure within each package
-            (pkg_dir / "staging").mkdir(exist_ok=True)
-            (pkg_dir / "intermediate").mkdir(exist_ok=True)
-            (pkg_dir / "marts").mkdir(exist_ok=True)
-        
-        # Create shared models directory for cross-package dependencies
-        (models_dir / "shared").mkdir(exist_ok=True)
-        
+        (models_dir / "staging").mkdir(exist_ok=True)
+        (models_dir / "intermediate").mkdir(exist_ok=True)
+        (models_dir / "marts").mkdir(exist_ok=True)
+
         # Generate dbt_project.yml
         project_config = self._generate_unified_project_yml(ir_project, transform_packages)
         (output_dir / "dbt_project.yml").write_text(yaml.dump(project_config, default_flow_style=False), encoding='utf-8')
@@ -138,22 +150,26 @@ class ProjectDBTGenerator:
         gitignore_content = self._generate_gitignore()
         (output_dir / ".gitignore").write_text(gitignore_content, encoding='utf-8')
     
-    def _generate_package_models(self, pkg_ir: IRPackage, output_dir: Path, ir_project: IRProject) -> Dict[str, Any]:
+    def _generate_package_models(self, pkg_ir: IRPackage, output_dir: Path, ir_project: IRProject, pkg_name: str) -> Dict[str, Any]:
         """Generate dbt models for a single package."""
-        
+
         models = {
             "staging": [],
             "intermediate": [],
             "marts": []
         }
-        
-        pkg_name = pkg_ir.package_name.lower()
-        pkg_dir = output_dir / "models" / pkg_name
-        
+
+        # Models live directly under models/staging|intermediate|marts
+        # (standard dbt layer convention) - not in a per-package subfolder.
+        # Use the caller-supplied registry key (matches transform_packages),
+        # not pkg_ir.package_name - the DTSX's internal package name can
+        # differ from its filename/registry key.
+        models_dir = output_dir / "models"
+
         # Process data flows
         for executable in pkg_ir.get_data_flows():
-            model_files = self._convert_dataflow_to_dbt_models(executable, pkg_dir, ir_project)
-            
+            model_files = self._convert_dataflow_to_dbt_models(executable, models_dir, pkg_name, ir_project)
+
             # Categorize models by complexity
             for model_file, model_info in model_files.items():
                 if model_info['type'] == 'source':
@@ -165,68 +181,129 @@ class ProjectDBTGenerator:
         
         # Process Execute SQL tasks
         for executable in pkg_ir.get_sql_tasks():
-            model_info = self._convert_sql_task_to_dbt_model(executable, pkg_dir, ir_project)
+            model_info = self._convert_sql_task_to_dbt_model(executable, models_dir, pkg_name, ir_project)
             if model_info:
                 # SQL tasks typically create final tables
                 models['marts'].append(model_info)
-        
+
         return models
-    
-    def _convert_dataflow_to_dbt_models(self, dataflow: Executable, pkg_dir: Path, ir_project: IRProject) -> Dict[str, Dict]:
+
+    def _convert_dataflow_to_dbt_models(self, dataflow: Executable, models_dir: Path, pkg_name: str, ir_project: IRProject) -> Dict[str, Dict]:
         """Convert SSIS data flow to dbt models."""
-        
+
         models = {}
         components = dataflow.components
-        
+
         # Analyze data flow structure
         sources = [c for c in components if self._is_source_component(c.component_type)]
         destinations = [c for c in components if self._is_destination_component(c.component_type)]
         transformations = [c for c in components if self._is_transformation_component(c.component_type)]
-        
+
+        dataflow_name = self.single_package_gen._safe_name(dataflow.object_name)
+
+        # component.id -> generated dbt model name, filled in as each
+        # component is processed so downstream components can ref() their
+        # real upstream model instead of a hardcoded placeholder.
+        id_to_model: Dict[str, str] = {}
+
         # Generate staging models for sources
         for source in sources:
-            model_info = self._generate_staging_model(source, pkg_dir)
+            model_info = self._generate_staging_model(source, models_dir, pkg_name, dataflow_name)
             models[model_info['file_path']] = model_info
-        
-        # Generate intermediate models for transformations
-        for transform in transformations:
-            model_info = self._generate_intermediate_model(transform, pkg_dir, sources)
+            id_to_model[source.id] = model_info['name']
+
+        # Generate intermediate models for transformations, in dependency
+        # order so each transform's upstream has already been assigned a
+        # model name by the time it's processed.
+        for transform in self._topological_order(transformations, components):
+            upstream_ref = self._resolve_upstream_ref(transform, id_to_model)
+            model_info = self._generate_intermediate_model(transform, models_dir, pkg_name, dataflow_name, upstream_ref)
             models[model_info['file_path']] = model_info
-        
+            id_to_model[transform.id] = model_info['name']
+
         # Generate mart models for destinations
         for dest in destinations:
-            model_info = self._generate_mart_model(dest, pkg_dir, transformations)
+            upstream_ref = self._resolve_upstream_ref(dest, id_to_model)
+            model_info = self._generate_mart_model(dest, models_dir, pkg_name, dataflow_name, upstream_ref)
             models[model_info['file_path']] = model_info
-        
+
         return models
-    
-    def _generate_staging_model(self, source_component: DataFlowComponent, pkg_dir: Path) -> Dict[str, Any]:
+
+    def _topological_order(self, transforms: List[DataFlowComponent], all_components: List[DataFlowComponent]) -> List[DataFlowComponent]:
+        """Order transformation components so each is processed after its upstream components.
+
+        Falls back to appending any unresolved remainder in original order
+        (e.g. a cycle, or an upstream outside this component set) rather
+        than looping forever or dropping components.
+        """
+        remaining = list(transforms)
+        transform_ids = {t.id for t in transforms}
+        resolved_ids = {c.id for c in all_components if c not in transforms}
+        ordered = []
+
+        while remaining:
+            progressed = False
+            for t in list(remaining):
+                if all(u in resolved_ids or u not in transform_ids for u in t.upstream_components):
+                    ordered.append(t)
+                    resolved_ids.add(t.id)
+                    remaining.remove(t)
+                    progressed = True
+            if not progressed:
+                ordered.extend(remaining)
+                break
+
+        return ordered
+
+    def _resolve_upstream_ref(self, component: DataFlowComponent, id_to_model: Dict[str, str]) -> Optional[str]:
+        """Find the dbt model name for a component's upstream data flow input, if resolved."""
+        for upstream_id in component.upstream_components:
+            if upstream_id in id_to_model:
+                return id_to_model[upstream_id]
+        return None
+
+    def _ref_clause(self, upstream_ref: Optional[str]) -> str:
+        """Build a ref() clause, or a flagged placeholder when wiring couldn't resolve the upstream component."""
+        if upstream_ref:
+            return f"{{{{ ref('{upstream_ref}') }}}}"
+        return "{{ ref('TODO_upstream_model') }}  -- MANUAL REVIEW: could not resolve this component's upstream data flow input"
+
+    def _generate_staging_model(self, source_component: DataFlowComponent, models_dir: Path, pkg_name: str, dataflow_name: str) -> Dict[str, Any]:
         """Generate staging model for source component."""
-        
-        model_name = f"stg_{source_component.name.lower()}"
-        model_file = pkg_dir / "staging" / f"{model_name}.sql"
-        
+
+        # Model names are unique dbt-project-wide (not just per output
+        # folder), so they must be qualified by package + data flow, not
+        # just the component's own name - the same component name (e.g.
+        # "OLE DB Source") recurs across many packages/data flows.
+        comp_name = self.single_package_gen._safe_name(source_component.name)
+        model_name = f"stg_{pkg_name}_{dataflow_name}_{comp_name}"
+        model_file = models_dir / "staging" / f"{model_name}.sql"
+
         # Generate SQL for source
         if source_component.sql:
-            sql_content = self.sql_converter.convert_tsql_to_snowflake(source_component.sql)
+            sql_content = self.sql_converter.convert_to_snowflake(source_component.sql)
         else:
-            sql_content = f"SELECT * FROM {{{{ source('{source_component.table or 'raw_data'}') }}}}"
-        
+            raw_table = source_component.table or 'raw_data'
+            sql_content = f"SELECT * FROM {{{{ source('raw', '{raw_table}') }}}}"
+            if not hasattr(self, '_raw_tables'):
+                self._raw_tables = set()
+            self._raw_tables.add(raw_table)
+
         model_content = f"""{{{{
   config(
     materialized='view',
-    tags=['staging', '{pkg_dir.name}']
+    tags=['staging', '{pkg_name}']
   )
 }}}}
 
 -- Staging model for {source_component.name}
--- Source: {source_component.component_type}
+-- Source: {source_component.component_type.value}
 
 {sql_content}
 """
-        
+
         model_file.write_text(model_content, encoding='utf-8')
-        
+
         return {
             'name': model_name,
             'file_path': str(model_file),
@@ -234,31 +311,32 @@ class ProjectDBTGenerator:
             'component_name': source_component.name,
             'description': f"Staging model for {source_component.name}"
         }
-    
-    def _generate_intermediate_model(self, transform_component: DataFlowComponent, pkg_dir: Path, sources: List[DataFlowComponent]) -> Dict[str, Any]:
+
+    def _generate_intermediate_model(self, transform_component: DataFlowComponent, models_dir: Path, pkg_name: str, dataflow_name: str, upstream_ref: Optional[str]) -> Dict[str, Any]:
         """Generate intermediate model for transformation component."""
-        
-        model_name = f"int_{transform_component.name.lower()}"
-        model_file = pkg_dir / "intermediate" / f"{model_name}.sql"
-        
+
+        comp_name = self.single_package_gen._safe_name(transform_component.name)
+        model_name = f"int_{pkg_name}_{dataflow_name}_{comp_name}"
+        model_file = models_dir / "intermediate" / f"{model_name}.sql"
+
         # Build SQL based on transformation type
-        sql_content = self._build_transformation_sql(transform_component, sources)
-        
+        sql_content = self._build_transformation_sql(transform_component, upstream_ref)
+
         model_content = f"""{{{{
   config(
     materialized='table',
-    tags=['intermediate', '{pkg_dir.name}']
+    tags=['intermediate', '{pkg_name}']
   )
 }}}}
 
 -- Intermediate transformation: {transform_component.name}
--- Type: {transform_component.component_type}
+-- Type: {transform_component.component_type.value}
 
 {sql_content}
 """
-        
+
         model_file.write_text(model_content, encoding='utf-8')
-        
+
         return {
             'name': model_name,
             'file_path': str(model_file),
@@ -266,20 +344,24 @@ class ProjectDBTGenerator:
             'component_name': transform_component.name,
             'description': f"Intermediate transformation for {transform_component.name}"
         }
-    
-    def _generate_mart_model(self, dest_component: DataFlowComponent, pkg_dir: Path, transformations: List[DataFlowComponent]) -> Dict[str, Any]:
+
+    def _generate_mart_model(self, dest_component: DataFlowComponent, models_dir: Path, pkg_name: str, dataflow_name: str, upstream_ref: Optional[str]) -> Dict[str, Any]:
         """Generate mart model for destination component."""
-        
-        model_name = f"mart_{dest_component.table or dest_component.name}".lower()
-        model_file = pkg_dir / "marts" / f"{model_name}.sql"
-        
+
+        # Qualified by data flow too: multiple data flows commonly append
+        # into the same physical destination table, and naming from the
+        # table alone would collide and silently overwrite those models.
+        table_ref = self.single_package_gen._safe_name(dest_component.table or dest_component.name)
+        model_name = f"mart_{pkg_name}_{table_ref}_{dataflow_name}"
+        model_file = models_dir / "marts" / f"{model_name}.sql"
+
         # Generate final model SQL
-        sql_content = self._build_destination_sql(dest_component, transformations)
-        
+        sql_content = self._build_destination_sql(dest_component, upstream_ref)
+
         model_content = f"""{{{{
   config(
     materialized='table',
-    tags=['marts', '{pkg_dir.name}'],
+    tags=['marts', '{pkg_name}'],
     indexes=[
       {{'columns': ['id'], 'type': 'btree'}}
     ]
@@ -287,13 +369,17 @@ class ProjectDBTGenerator:
 }}}}
 
 -- Final mart model: {dest_component.table or dest_component.name}
--- Destination: {dest_component.component_type}
+-- Destination: {dest_component.component_type.value}
+-- MANUAL REVIEW: if other data flows in this package (or others) also load
+-- into {dest_component.table or dest_component.name}, dbt needs one physical
+-- model per target table - consolidate this with the other mart_{pkg_name}_{table_ref}_*
+-- models (e.g. a union) rather than running them as separate same-named tables.
 
 {sql_content}
 """
-        
+
         model_file.write_text(model_content, encoding='utf-8')
-        
+
         return {
             'name': model_name,
             'file_path': str(model_file),
@@ -302,46 +388,59 @@ class ProjectDBTGenerator:
             'table_name': dest_component.table,
             'description': f"Final mart for {dest_component.table or dest_component.name}"
         }
-    
-    def _build_transformation_sql(self, transform: DataFlowComponent, sources: List[DataFlowComponent]) -> str:
+
+    def _build_transformation_sql(self, transform: DataFlowComponent, upstream_ref: Optional[str]) -> str:
         """Build SQL for transformation component."""
-        
+
+        upstream_clause = self._ref_clause(upstream_ref)
+
         if transform.component_type == ComponentType.DERIVED_COLUMN:
-            return self._build_derived_column_sql(transform)
+            return self._build_derived_column_sql(transform, upstream_clause)
         elif transform.component_type == ComponentType.LOOKUP:
-            return self._build_lookup_sql(transform)
+            return self._build_lookup_sql(transform, upstream_clause)
         elif transform.component_type == ComponentType.CONDITIONAL_SPLIT:
-            return self._build_conditional_split_sql(transform)
+            return self._build_conditional_split_sql(transform, upstream_clause)
         elif transform.component_type == ComponentType.AGGREGATE:
-            return self._build_aggregate_sql(transform)
+            return self._build_aggregate_sql(transform, upstream_clause)
         else:
-            return f"-- TODO: Implement transformation for {transform.component_type}\\nSELECT * FROM {{{{ ref('upstream_model') }}}}"
-    
-    def _build_derived_column_sql(self, transform: DataFlowComponent) -> str:
+            return f"-- TODO: Implement transformation for {transform.component_type.value}\nSELECT * FROM {upstream_clause}"
+
+    def _build_derived_column_sql(self, transform: DataFlowComponent, upstream_clause: str) -> str:
         """Build SQL for derived column transformation."""
-        
+
         if transform.expression:
-            converted_expr = self.sql_converter.convert_tsql_to_snowflake(transform.expression)
+            converted_expr = self.sql_converter.convert_to_snowflake(transform.expression)
             return f"""
 SELECT *,
     {converted_expr} AS derived_column
-FROM {{{{ ref('upstream_model') }}}}
+FROM {upstream_clause}
 """
         else:
-            return "SELECT * FROM {{ ref('upstream_model') }}"
-    
-    def _build_lookup_sql(self, transform: DataFlowComponent) -> str:
+            return f"SELECT * FROM {upstream_clause}"
+
+    def _build_lookup_sql(self, transform: DataFlowComponent, upstream_clause: str) -> str:
         """Build SQL for lookup transformation."""
-        
+
         join_keys = transform.join_on or ['id']
-        ref_table = transform.ref or 'lookup_table'
-        
+
+        # transform.ref names the raw SSIS lookup reference table, not a
+        # dbt model - it must be joined via source(), never ref() (a bare
+        # ref('lookup_table') placeholder doesn't exist anywhere and broke
+        # `dbt parse` for every project containing a Lookup component).
+        if not hasattr(self, '_raw_tables'):
+            self._raw_tables = set()
+        lookup_table = transform.ref or 'TODO_lookup_table'
+        self._raw_tables.add(lookup_table)
+        lookup_clause = f"{{{{ source('raw', '{lookup_table}') }}}}"
+        if not transform.ref:
+            lookup_clause += " /* MANUAL REVIEW: could not resolve this lookup's reference table */"
+
         return f"""
-SELECT 
+SELECT
     main.*,
     lookup.* EXCLUDE ({', '.join(join_keys)})
-FROM {{{{ ref('upstream_model') }}}} AS main
-LEFT JOIN {{{{ ref('{ref_table}') }}}} AS lookup
+FROM {upstream_clause} AS main
+LEFT JOIN {lookup_clause} AS lookup
     ON {' AND '.join(f'main.{key} = lookup.{key}' for key in join_keys)}
 """
     
@@ -403,9 +502,10 @@ LEFT JOIN {{{{ ref('{ref_table}') }}}} AS lookup
         """Generate unified dbt_project.yml configuration."""
         
         return {
+            # NOTE: dbt_project.yml has no top-level 'description' key -
+            # dbt rejects it ("Additional properties are not allowed").
             'name': f"{ir_project.project_name.lower()}_dbt",
             'version': ir_project.project_version,
-            'description': f"dbt project generated from SSIS project: {ir_project.project_name}",
             'profile': f"{ir_project.project_name.lower()}_profile",
             
             'model-paths': ["models"],
@@ -419,26 +519,23 @@ LEFT JOIN {{{{ ref('{ref_table}') }}}} AS lookup
             
             'require-dbt-version': ">=1.7.0",
             
+            # Models live directly under models/staging|intermediate|marts
+            # (not one config block per SSIS package) - matches the actual
+            # folder layout _create_unified_dbt_project creates.
             'models': {
                 f"{ir_project.project_name.lower()}_dbt": {
-                    'materialized': 'view',
-                    **{pkg_name.lower(): {
-                        'staging': {
-                            'materialized': 'view',
-                            '+tags': ['staging']
-                        },
-                        'intermediate': {
-                            'materialized': 'table',
-                            '+tags': ['intermediate']
-                        },
-                        'marts': {
-                            'materialized': 'table',
-                            '+tags': ['marts']
-                        }
-                    } for pkg_name in transform_packages},
-                    'shared': {
-                        'materialized': 'view',
-                        '+tags': ['shared']
+                    '+materialized': 'view',
+                    'staging': {
+                        '+materialized': 'view',
+                        '+tags': ['staging']
+                    },
+                    'intermediate': {
+                        '+materialized': 'table',
+                        '+tags': ['intermediate']
+                    },
+                    'marts': {
+                        '+materialized': 'table',
+                        '+tags': ['marts']
                     }
                 }
             },
@@ -451,13 +548,23 @@ LEFT JOIN {{{{ ref('{ref_table}') }}}} AS lookup
         }
     
     def _generate_profiles_yml(self, ir_project: IRProject) -> Dict[str, Any]:
-        """Generate profiles.yml template."""
-        
+        """Generate profiles.yml template.
+
+        Default target ('dev') use local DuckDB file, no warehouse credential
+        needed - good for exploring generated SQL/lineage without a Snowflake
+        account. 'snowflake_dev'/'prod' targets kept for real deployment later.
+        """
+
         return {
             f"{ir_project.project_name.lower()}_profile": {
                 'target': 'dev',
                 'outputs': {
                     'dev': {
+                        'type': 'duckdb',
+                        'path': f"{ir_project.project_name.lower()}.duckdb",
+                        'threads': 4
+                    },
+                    'snowflake_dev': {
                         'type': 'snowflake',
                         'account': '{{ env_var("SNOWFLAKE_ACCOUNT") }}',
                         'user': '{{ env_var("SNOWFLAKE_USER") }}',
@@ -512,62 +619,55 @@ LEFT JOIN {{{{ ref('{ref_table}') }}}} AS lookup
             ComponentType.SORT
         }
     
-    def _build_destination_sql(self, dest: DataFlowComponent, transformations: List[DataFlowComponent]) -> str:
+    def _build_destination_sql(self, dest: DataFlowComponent, upstream_ref: Optional[str]) -> str:
         """Build SQL for destination component."""
-        
-        # Find the transformation that feeds this destination
-        upstream_model = "upstream_model"
-        for transform in transformations:
-            if dest.id in transform.outputs:
-                upstream_model = f"int_{transform.name.lower()}"
-                break
-        
-        return f"SELECT * FROM {{{{ ref('{upstream_model}') }}}}"
-    
-    def _build_conditional_split_sql(self, transform: DataFlowComponent) -> str:
+        return f"SELECT * FROM {self._ref_clause(upstream_ref)}"
+
+    def _build_conditional_split_sql(self, transform: DataFlowComponent, upstream_clause: str) -> str:
         """Build SQL for conditional split transformation."""
-        
+
         if transform.expression:
-            condition = self.sql_converter.convert_tsql_to_snowflake(transform.expression)
+            condition = self.sql_converter.convert_to_snowflake(transform.expression)
             return f"""
 SELECT *,
-    CASE 
+    CASE
         WHEN {condition} THEN 'output_1'
         ELSE 'output_default'
     END AS split_condition
-FROM {{{{ ref('upstream_model') }}}}
+FROM {upstream_clause}
 """
         else:
-            return "SELECT * FROM {{ ref('upstream_model') }}"
-    
-    def _build_aggregate_sql(self, transform: DataFlowComponent) -> str:
+            return f"SELECT * FROM {upstream_clause}"
+
+    def _build_aggregate_sql(self, transform: DataFlowComponent, upstream_clause: str) -> str:
         """Build SQL for aggregate transformation."""
-        
+
         # Default aggregate - customize based on properties
-        return """
-SELECT 
+        return f"""
+SELECT
     COUNT(*) as record_count,
     MAX(updated_at) as last_updated
-FROM {{ ref('upstream_model') }}
+FROM {upstream_clause}
 GROUP BY 1
 """
-    
-    def _convert_sql_task_to_dbt_model(self, sql_task: Executable, pkg_dir: Path, ir_project: IRProject) -> Optional[Dict[str, Any]]:
+
+    def _convert_sql_task_to_dbt_model(self, sql_task: Executable, models_dir: Path, pkg_name: str, ir_project: IRProject) -> Optional[Dict[str, Any]]:
         """Convert Execute SQL task to dbt model."""
-        
+
         if not sql_task.sql:
             return None
-        
-        model_name = f"sql_{sql_task.object_name.lower()}"
-        model_file = pkg_dir / "marts" / f"{model_name}.sql"
-        
+
+        task_name = self.single_package_gen._safe_name(sql_task.object_name)
+        model_name = f"sql_{pkg_name}_{task_name}"
+        model_file = models_dir / "marts" / f"{model_name}.sql"
+
         # Convert SQL to Snowflake
-        converted_sql = self.sql_converter.convert_tsql_to_snowflake(sql_task.sql)
-        
+        converted_sql = self.sql_converter.convert_to_snowflake(sql_task.sql)
+
         model_content = f"""{{{{
   config(
     materialized='table',
-    tags=['marts', 'sql_task', '{pkg_dir.name}']
+    tags=['marts', 'sql_task', '{pkg_name}']
   )
 }}}}
 
@@ -609,9 +709,22 @@ GROUP BY 1
         
         schema_config = {
             'version': 2,
+            'sources': [],
             'models': []
         }
-        
+
+        # Raw source tables referenced by staging models' source() calls,
+        # collected as those models were generated (see _generate_staging_model),
+        # so those calls resolve under `dbt parse`/`dbt compile` without a
+        # real warehouse connection.
+        raw_tables = getattr(self, '_raw_tables', set())
+        if raw_tables:
+            schema_config['sources'].append({
+                'name': 'raw',
+                'description': 'Raw data sources migrated from SSIS',
+                'tables': [{'name': table} for table in sorted(raw_tables)]
+            })
+
         # Add models from all packages
         for pkg_name, models in all_models.items():
             for category in ['staging', 'intermediate', 'marts']:
@@ -619,7 +732,9 @@ GROUP BY 1
                     model_config = {
                         'name': model['name'],
                         'description': model.get('description', ''),
-                        'tags': [category, pkg_name],
+                        'config': {
+                            'tags': [category, pkg_name]
+                        },
                         'columns': [
                             {
                                 'name': 'id',
@@ -629,7 +744,7 @@ GROUP BY 1
                         ]
                     }
                     schema_config['models'].append(model_config)
-        
+
         # Write schema.yml
         schema_file = output_dir / "models" / "schema.yml"
         schema_file.write_text(yaml.dump(schema_config, default_flow_style=False), encoding='utf-8')
@@ -661,10 +776,10 @@ This dbt project was generated from SSIS project: **{ir_project.project_name}**
 
 ## Getting Started
 
-1. Set up your Snowflake credentials in `~/.dbt/profiles.yml` (see `profiles.yml.template`)
+1. Copy `profiles.yml.template` to `~/.dbt/profiles.yml`. The `dev` target uses local DuckDB - no warehouse credentials needed to explore the generated models.
 2. Install dbt dependencies: `dbt deps`
 3. Test connection: `dbt debug`
-4. Run all models: `dbt run`
+4. Run all models: `dbt run` (staging models with a real source table will fail to find data locally - that's expected; use `dbt compile`/`dbt show` to inspect generated SQL without needing real data)
 5. Test data quality: `dbt test`
 6. Generate documentation: `dbt docs generate && dbt docs serve`
 
@@ -725,27 +840,29 @@ This project contains models from {len(transform_packages)} SSIS transformation 
 
 ### Model Organization
 
+Models from every SSIS package live together under the standard dbt layers
+(distinguished by name and by a `<package>` tag, not by a per-package
+subfolder):
+
 ```
 models/
-├── shared/          # Cross-package shared models
-{chr(10).join(f"├── {pkg.lower()}/       # Models from {pkg} package" for pkg in transform_packages)}
-│   ├── staging/     # Raw data preparation
-│   ├── intermediate/# Business logic transformations  
-│   └── marts/       # Final analytics-ready tables
+├── staging/         # Raw data preparation, one model per source component
+├── intermediate/    # Business logic transformations
+└── marts/           # Final analytics-ready tables
 ```
 
 ## 🚀 Quick Start
 
 ### Prerequisites
 - dbt Core 1.7.0+
-- Snowflake account and credentials
+- `pip install dbt-duckdb` for local exploration (no warehouse account needed), or `dbt-snowflake` to run against real data
 
 ### Setup
-1. **Configure your profile**:
+1. **Configure your profile** - default target is local DuckDB, no credentials required:
    ```bash
    cp profiles.yml.template ~/.dbt/profiles.yml
-   # Edit with your Snowflake credentials
    ```
+   To run against real Snowflake data later, switch `target` to `snowflake_dev`/`prod` and set the `SNOWFLAKE_*` env vars.
 
 2. **Install and test**:
    ```bash
@@ -807,6 +924,10 @@ target/
 dbt_packages/
 logs/
 .env
+
+# local exploration DB (no warehouse credentials needed)
+*.duckdb
+*.duckdb.wal
 
 # OS
 .DS_Store

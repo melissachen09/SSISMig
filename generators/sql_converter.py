@@ -380,13 +380,16 @@ class SQLDialectConverter:
     
     def _cleanup_sql(self, sql: str) -> str:
         """Final cleanup of the converted SQL."""
-        # Remove extra whitespace
-        cleaned = re.sub(r'\s+', ' ', sql).strip()
-        
+        # Collapse runs of horizontal whitespace only - collapsing newlines
+        # here would merge "--" line comments into the code that follows
+        # them, silently commenting out real SQL.
+        lines = [re.sub(r'[ \t]+', ' ', line).strip() for line in sql.splitlines()]
+        cleaned = '\n'.join(line for line in lines if line)
+
         # Ensure proper line breaks for readability
-        cleaned = re.sub(r'\s+(SELECT|FROM|WHERE|GROUP BY|ORDER BY|HAVING)\s+', r'\n\1 ', cleaned, flags=re.IGNORECASE)
-        
-        return cleaned
+        cleaned = re.sub(r'[ \t]*\b(SELECT|FROM|WHERE|GROUP BY|ORDER BY|HAVING)\b[ \t]+', r'\n\1 ', cleaned, flags=re.IGNORECASE)
+
+        return cleaned.strip()
     
     def get_conversion_notes(self) -> List[str]:
         """Get notes about the conversions performed.

@@ -4,6 +4,7 @@ Handles parsing SSIS Data Flow tasks and their constituent components
 according to section 8.3 of the migration plan.
 """
 import logging
+import re
 from typing import Dict, List, Optional, Set
 from lxml import etree
 from models.ir import DataFlowComponent, ComponentType, Executable
@@ -32,7 +33,12 @@ class DataFlowParser:
             executable: Executable to populate with components
         """
         pipeline = obj_data.find("Pipeline:Pipeline", namespaces=self.namespaces)
-        
+        if pipeline is None:
+            # Real-world SSIS exports often serialize the pipeline as plain,
+            # unprefixed lowercase elements (<pipeline>, <component>, ...)
+            # rather than the namespaced Pipeline:Pipeline form.
+            pipeline = obj_data.find("pipeline")
+
         if pipeline is None:
             logger.warning(f"No pipeline found in data flow task: {executable.object_name}")
             return
@@ -62,7 +68,9 @@ class DataFlowParser:
         """
         components = []
         comp_elements = pipeline.xpath(".//Pipeline:component", namespaces=self.namespaces)
-        
+        if not comp_elements:
+            comp_elements = pipeline.xpath(".//component")
+
         for comp_elem in comp_elements:
             component = self._parse_single_component(comp_elem)
             if component:
@@ -79,8 +87,10 @@ class DataFlowParser:
         Returns:
             DataFlowComponent object or None if unsupported
         """
-        comp_id = comp_elem.get("id")
-        comp_name = comp_elem.get("name") 
+        # Real-world SSIS exports identify components via "refId" rather
+        # than the "id" attribute used by the namespaced Pipeline schema.
+        comp_id = comp_elem.get("id") or comp_elem.get("refId")
+        comp_name = comp_elem.get("name")
         class_id = comp_elem.get("componentClassID")
         
         if not comp_id or not comp_name or not class_id:
@@ -158,7 +168,9 @@ class DataFlowParser:
         """
         # Get component properties
         props = comp_elem.xpath(".//Pipeline:properties/Pipeline:property", namespaces=self.namespaces)
-        
+        if not props:
+            props = comp_elem.xpath(".//properties/property")
+
         for prop in props:
             prop_name = prop.get("name")
             prop_value = prop.text
@@ -179,19 +191,27 @@ class DataFlowParser:
             # Store all properties for reference
             component.properties[prop_name] = prop_value
     
+    @staticmethod
+    def _clean_table_ref(raw: str) -> str:
+        """Strip SSIS bracket-qualified table refs, e.g. [dbo].[Table] -> dbo.Table."""
+        return raw.strip().replace("[", "").replace("]", "")
+
     def _extract_source_properties(self, prop_name: str, prop_value: str, component: DataFlowComponent) -> None:
         """Extract source component properties."""
         if prop_name == "SqlCommand":
             component.sql = prop_value.strip()
-        elif prop_name == "TableOrViewName":
-            component.table = prop_value.strip()
+        elif prop_name in ("TableOrViewName", "OpenRowset") and prop_value.strip():
+            component.table = self._clean_table_ref(prop_value)
         elif prop_name == "AccessMode":
             component.properties["access_mode"] = prop_value
-    
+
     def _extract_destination_properties(self, prop_name: str, prop_value: str, component: DataFlowComponent) -> None:
         """Extract destination component properties."""
-        if prop_name == "TableOrViewName":
-            component.table = prop_value.strip()
+        # "TableOrViewName" is used in access-mode "table or view name"; real
+        # SSIS fast-load destinations (access mode 3) store the target under
+        # "OpenRowset" instead - both need to map to component.table.
+        if prop_name in ("TableOrViewName", "OpenRowset") and prop_value.strip():
+            component.table = self._clean_table_ref(prop_value)
         elif prop_name == "FastLoadOptions":
             component.properties["load_options"] = prop_value
         elif prop_name == "FastLoadKeepIdentity":
@@ -229,7 +249,9 @@ class DataFlowParser:
             pipeline: Pipeline XML element
         """
         path_elements = pipeline.xpath(".//Pipeline:path", namespaces=self.namespaces)
-        
+        if not path_elements:
+            path_elements = pipeline.xpath(".//path")
+
         for path_elem in path_elements:
             start_id = path_elem.get("startId")
             end_id = path_elem.get("endId")
@@ -241,28 +263,46 @@ class DataFlowParser:
                     "path_id": path_elem.get("id", "")
                 })
     
+    _ENDPOINT_SUFFIX = re.compile(r'\.(?:Outputs|Inputs)\[[^\]]*\]$')
+
+    @classmethod
+    def _endpoint_component_id(cls, endpoint: str) -> str:
+        """Resolve a path endpoint to its owning component id.
+
+        Real-world SSIS exports identify path endpoints as
+        "<component refId>.Outputs[<output name>]" / "...Inputs[...]"
+        rather than the bare component id, so a direct dict lookup by
+        component id never matches. Strip that suffix to recover it.
+        """
+        return cls._ENDPOINT_SUFFIX.sub("", endpoint)
+
     def _wire_components(self, components: List[DataFlowComponent]) -> None:
         """Wire up component inputs and outputs based on parsed paths.
-        
+
         Args:
             components: List of components to wire
         """
         # Create component lookup by ID
         comp_by_id = {comp.id: comp for comp in components}
-        
+
         # Process path connections
         for path in self.path_connections:
-            start_comp = comp_by_id.get(path["start"])
-            end_comp = comp_by_id.get(path["end"])
-            
+            start_comp = comp_by_id.get(path["start"]) or comp_by_id.get(self._endpoint_component_id(path["start"]))
+            end_comp = comp_by_id.get(path["end"]) or comp_by_id.get(self._endpoint_component_id(path["end"]))
+
             if start_comp and end_comp:
                 # Add output to start component
                 if path["path_id"] not in start_comp.outputs:
                     start_comp.outputs.append(path["path_id"])
-                
-                # Add input to end component  
+
+                # Add input to end component
                 if path["path_id"] not in end_comp.inputs:
                     end_comp.inputs.append(path["path_id"])
+
+                # Direct component-to-component adjacency, used by the dbt
+                # generators to build correct upstream ref()s.
+                if start_comp.id not in end_comp.upstream_components:
+                    end_comp.upstream_components.append(start_comp.id)
         
         # Log wiring summary
         for comp in components:

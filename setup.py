@@ -6,6 +6,7 @@ setup(
     description="SSIS to Airflow/dbt Migration Tool",
     author="AI Assistant",
     packages=find_packages(),
+    py_modules=["ssis_project_migrator"],
     python_requires=">=3.8",
     install_requires=[
         "lxml>=4.9.0",

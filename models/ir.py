@@ -120,9 +120,10 @@ class DataFlowComponent(BaseModel):
     properties: Dict[str, Any] = Field(default_factory=dict)
     inputs: List[str] = Field(default_factory=list, description="Input path IDs")
     outputs: List[str] = Field(default_factory=list, description="Output path IDs")
+    upstream_components: List[str] = Field(default_factory=list, description="IDs of components that feed directly into this one via a data flow path")
     join_on: List[str] = Field(default_factory=list, description="Join keys for lookup/merge")
-    ref: Optional[str] = Field(description="Reference table for lookup")
-    mode: Optional[str] = Field(description="Insert mode: append, merge, truncate")
+    ref: Optional[str] = Field(default=None, description="Reference table for lookup")
+    mode: Optional[str] = Field(default=None, description="Insert mode: append, merge, truncate")
 
 
 class Executable(BaseModel):

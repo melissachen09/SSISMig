@@ -290,14 +290,20 @@ class DBTProjectGenerator:
         transforms = [c for c in components if c not in sources and c not in destinations]
         
         # Generate staging models from sources
+        dataflow_name = self._safe_name(dataflow_exe.get('object_name', 'dataflow'))
+        source_model_names = []
         for source_comp in sources:
             model_file = self._generate_source_model(source_comp, dataflow_exe, output_path)
             if model_file:
                 generated_files.append(model_file)
-        
+                source_model_names.append(f"stg_{dataflow_name}_{self._safe_name(source_comp.get('name', 'source'))}")
+
         # Generate intermediate models for complex transformations
         if transforms:
-            model_file = self._generate_transform_model(dataflow_exe, transforms, output_path)
+            # Fall back to the placeholder only if this data flow had no
+            # source component to build a real ref() from.
+            upstream_model = source_model_names[0] if source_model_names else None
+            model_file = self._generate_transform_model(dataflow_exe, transforms, output_path, upstream_model)
             if model_file:
                 generated_files.append(model_file)
         
@@ -309,10 +315,14 @@ class DBTProjectGenerator:
         
         return generated_files
     
-    def _generate_source_model(self, source_comp: Dict[str, Any], dataflow_exe: Dict[str, Any], 
+    def _generate_source_model(self, source_comp: Dict[str, Any], dataflow_exe: Dict[str, Any],
                               output_path: Path) -> Optional[str]:
         """Generate staging model from source component."""
-        model_name = f"stg_{self._safe_name(source_comp.get('name', 'source'))}"
+        # Qualify with the parent data flow name - source component names
+        # (e.g. "OLE SRC Extract") are commonly reused across data flows and
+        # would otherwise collide and overwrite each other's output file.
+        dataflow_name = self._safe_name(dataflow_exe.get('object_name', 'dataflow'))
+        model_name = f"stg_{dataflow_name}_{self._safe_name(source_comp.get('name', 'source'))}"
         model_path = output_path / "models" / "staging" / f"{model_name}.sql"
         
         # Extract SQL or table reference
@@ -342,25 +352,33 @@ class DBTProjectGenerator:
         
         return str(model_path)
     
-    def _generate_transform_model(self, dataflow_exe: Dict[str, Any], 
-                                 transforms: List[Dict[str, Any]], 
-                                 output_path: Path) -> Optional[str]:
+    def _generate_transform_model(self, dataflow_exe: Dict[str, Any],
+                                 transforms: List[Dict[str, Any]],
+                                 output_path: Path,
+                                 upstream_model: Optional[str] = None) -> Optional[str]:
         """Generate intermediate model for transformations."""
         model_name = f"int_{self._safe_name(dataflow_exe.get('object_name', 'transform'))}"
         model_path = output_path / "models" / "intermediate" / f"{model_name}.sql"
-        
+
         # Build transformation SQL
         select_clauses = []
-        from_clause = "{{ ref('stg_source') }}"  # Placeholder
-        
+        if upstream_model:
+            from_clause = f"{{{{ ref('{upstream_model}') }}}}"
+        else:
+            # No source component was generated for this data flow (e.g. the
+            # source was unresolvable) - flag it rather than pointing at a
+            # ref() that will never resolve.
+            from_clause = "{{ ref('TODO_upstream_source') }}  -- manual review: no source model found for this data flow"
+
         for transform in transforms:
             comp_type = transform.get("component_type", "")
-            
+
             if comp_type == "DerivedColumn":
                 expression = transform.get("expression", "")
                 if expression:
                     converted_expr = self.sql_converter.convert_to_snowflake(expression, "tsql")
-                    select_clauses.append(f"    {converted_expr} as {transform.get('name', 'derived_col')}")
+                    col_alias = self._safe_name(transform.get('name', 'derived_col'))
+                    select_clauses.append(f"    {converted_expr} as {col_alias}")
             
             elif comp_type == "Lookup":
                 join_sql = self._generate_lookup_join(transform)
@@ -396,9 +414,15 @@ from {from_clause}
         if not table_name:
             return None
         
-        model_name = f"mart_{self._safe_name(table_name)}"
+        # Qualify with the parent data flow name. Multiple data flows
+        # commonly append into the same physical destination table (e.g.
+        # several extracts feeding one combined table) - naming the file
+        # from the table alone collides across them and silently overwrites
+        # the earlier ones on disk, dropping their logic entirely.
+        dataflow_name = self._safe_name(dataflow_exe.get('object_name', 'transform'))
+        model_name = f"mart_{self._safe_name(table_name)}_{dataflow_name}"
         model_path = output_path / "models" / "marts" / f"{model_name}.sql"
-        
+
         # Determine materialization based on mode
         mode = dest_comp.get("mode", "append")
         if mode == "merge":
@@ -407,9 +431,13 @@ from {from_clause}
         else:
             materialization = "table"
             config_options = ""
-        
+
         model_content = f"""-- Migrated from SSIS: {dataflow_exe.get('object_name')} -> {dest_comp.get('name')}
 -- Destination table: {table_name}
+-- MANUAL REVIEW: if other data flows in this package also load into
+-- {table_name}, dbt needs one physical model per target table - consolidate
+-- this with the other mart_{self._safe_name(table_name)}_* models (e.g. a
+-- union) rather than running them as separate same-named tables.
 -- Migration timestamp: {datetime.now().isoformat()}
 
 {{{{ config(materialized='{materialization}'{config_options}) }}}}
@@ -459,10 +487,13 @@ select * from {{{{ ref('int_{self._safe_name(dataflow_exe.get("object_name", "tr
         
         if not join_keys or not lookup_table:
             return ""
-        
+
         join_condition = " and ".join([f"base.{key} = lookup.{key}" for key in join_keys])
-        
-        return f"""left join {{{{ ref('{lookup_table}') }}}} as lookup
+
+        # lookup_table names the raw SSIS lookup reference table, not a dbt
+        # model - joins go through source(), not ref() (a bare ref() to it
+        # would be a dangling reference no dbt model ever produces).
+        return f"""left join {{{{ source('raw', '{lookup_table}') }}}} as lookup
     on {join_condition}"""
     
     def _generate_schema_yml(self, transform_ir: Dict[str, Any]) -> str:
@@ -480,6 +511,9 @@ select * from {{{{ ref('int_{self._safe_name(dataflow_exe.get("object_name", "tr
                 table = component.get("table")
                 if table and component.get("component_type", "").endswith("Source"):
                     source_tables.add(table)
+                lookup_ref = component.get("ref")
+                if lookup_ref and component.get("component_type", "").endswith("Lookup"):
+                    source_tables.add(lookup_ref)
         
         if source_tables:
             schema_config["sources"].append({

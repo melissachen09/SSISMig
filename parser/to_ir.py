@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Optional, Dict, Any
 from lxml import etree
 
-from models.ir import IRPackage, MigrationReport
+from models.ir import IRPackage, MigrationReport, ExecutableType
 from .dtsx_reader import DTSXReader, DTSXParseError
 from .dataflow_parser import DataFlowParser
 from .precedence_parser import PrecedenceParser  
@@ -81,7 +81,7 @@ class DTSXToIRConverter:
             # Parse data flow components
             dataflow_parser = DataFlowParser(reader.namespaces)
             for executable in executables:
-                if str(executable.type) == "DataFlow":
+                if executable.type == ExecutableType.DATA_FLOW:
                     # Find the corresponding XML element
                     exe_elements = reader.root.xpath(
                         f".//DTS:Executable[@DTS:refId='{executable.id}']",

@@ -5,8 +5,8 @@ This is the main CLI entry point for converting complete SSIS projects (.ispac f
 or project directories) to Airflow DAGs and dbt projects with proper orchestration.
 
 Usage:
-    ssis-project-migrate --project path/to/project.ispac --out ./build
-    ssis-project-migrate --project path/to/project-folder --out ./build --mode mixed
+    ssis-project-migrate migrate --project path/to/project.ispac --out ./build
+    ssis-project-migrate migrate --project path/to/project-folder --out ./build --mode mixed
 """
 import logging
 import sys
@@ -26,6 +26,14 @@ from generators.project_dbt_gen import ProjectDBTGenerator
 from generators.airflow_gen import AirflowDAGGenerator
 from models.ir import IRProject, ProjectMigrationReport, MigrationReport
 
+# Console output below uses emoji. On Windows, stdout/stderr default to the
+# system codepage (e.g. cp1252) rather than UTF-8, which raises
+# UnicodeEncodeError and crashes the whole command the moment any emoji is
+# written - typically right at the end, after all real work already
+# succeeded. Force UTF-8 with a safe fallback so it can't crash the run.
+for _stream in (sys.stdout, sys.stderr):
+    if hasattr(_stream, "reconfigure"):
+        _stream.reconfigure(encoding="utf-8", errors="backslashreplace")
 
 # Configure logging
 logging.basicConfig(
@@ -33,7 +41,7 @@ logging.basicConfig(
     format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
     handlers=[
         logging.StreamHandler(sys.stdout),
-        logging.FileHandler('ssis_project_migration.log')
+        logging.FileHandler('ssis_project_migration.log', encoding='utf-8')
     ]
 )
 
